@@ -2,7 +2,11 @@
 
 import connectDB from "@/lib/db";
 import Song from "@/models/Song";
-import { uploadMusicToS3 } from "@/lib/s3-upload";
+import { uploadMusicToS3, deleteFileFromS3 } from "@/lib/s3-upload";
+import {
+  uploadImageToCloudinary,
+  deleteImageFromCloudinary,
+} from "@/lib/cloudinary-upload";
 
 export interface CreateSongInput {
   name: string;
@@ -67,12 +71,23 @@ export async function createSong(
     const releaseYear = formData.get("releaseYear")
       ? parseInt(formData.get("releaseYear") as string)
       : undefined;
-    const imageUrl = formData.get("imageUrl") as string | undefined;
     const lyrics = formData.get("lyrics") as string | undefined;
     const tagsString = formData.get("tags") as string | undefined;
     const tags = tagsString
       ? tagsString.split(",").map((tag) => tag.trim())
       : [];
+
+    // Handle image upload if provided
+    let imageUrl: string | undefined = undefined;
+    const imageFile = formData.get("image") as File | null;
+    if (imageFile && imageFile.size > 0) {
+      try {
+        const imageResult = await uploadImageToCloudinary(imageFile);
+        imageUrl = imageResult.imageUrl;
+      } catch (error) {
+        console.warn("Failed to upload image, continuing without it:", error);
+      }
+    }
 
     // Validate required fields
     if (!name || !artist) {
@@ -227,12 +242,15 @@ export async function toggleFavorite(id: string) {
 }
 
 /**
- * Server action to delete a song
+ * Server action to update a song
  */
-export async function deleteSong(id: string) {
+export async function updateSong(
+  id: string,
+  updates: Partial<CreateSongInput>
+) {
   try {
     await connectDB();
-    const song = await Song.findByIdAndDelete(id);
+    const song = await Song.findById(id);
 
     if (!song) {
       return {
@@ -241,9 +259,69 @@ export async function deleteSong(id: string) {
       };
     }
 
+    // Update the song with provided fields
+    Object.assign(song, updates);
+    await song.save();
+
     return {
       success: true,
-      message: "Song deleted successfully",
+      message: "Song updated successfully",
+      song: JSON.parse(JSON.stringify(song)),
+    };
+  } catch (error: any) {
+    console.error("Error updating song:", error);
+    return {
+      success: false,
+      error: error.message,
+    };
+  }
+}
+
+/**
+ * Server action to delete a song (with S3 and Cloudinary cleanup)
+ */
+export async function deleteSong(id: string) {
+  try {
+    await connectDB();
+    const song = await Song.findById(id);
+
+    if (!song) {
+      return {
+        success: false,
+        error: "Song not found",
+      };
+    }
+
+    // Delete file from S3
+    if (song.fileUrl) {
+      try {
+        await deleteFileFromS3(song.fileUrl);
+      } catch (error) {
+        console.warn("Failed to delete file from S3:", error);
+        // Continue with deletion even if S3 deletion fails
+      }
+    }
+
+    // Delete image from Cloudinary if it exists and is a Cloudinary URL
+    if (song.imageUrl && song.imageUrl.includes("cloudinary.com")) {
+      try {
+        // Extract public ID from Cloudinary URL
+        const urlParts = song.imageUrl.split("/");
+        const lastPart = urlParts[urlParts.length - 1];
+        const publicId = `music-covers/${lastPart.split(".")[0]}`;
+        await deleteImageFromCloudinary(publicId);
+      } catch (error) {
+        console.warn("Failed to delete image from Cloudinary:", error);
+        // Continue with deletion even if Cloudinary deletion fails
+      }
+    }
+
+    // Delete from database
+    await Song.findByIdAndDelete(id);
+
+    return {
+      success: true,
+      message: "Song and associated files deleted successfully",
     };
   } catch (error: any) {
     console.error("Error deleting song:", error);
@@ -298,6 +376,160 @@ export async function getFavoriteSongs() {
     return {
       success: false,
       error: error.message,
+    };
+  }
+}
+
+/**
+ * Server action to get dashboard statistics
+ */
+export async function getDashboardStats() {
+  try {
+    await connectDB();
+
+    const totalSongs = await Song.countDocuments();
+    const totalPlays = await Song.aggregate([
+      { $group: { _id: null, total: { $sum: "$playCount" } } },
+    ]);
+    const totalFavorites = await Song.countDocuments({ isFavorite: true });
+    const totalStorage = await Song.aggregate([
+      { $group: { _id: null, total: { $sum: "$fileSize" } } },
+    ]);
+
+    const recentSongs = await Song.find()
+      .sort({ uploadedAt: -1 })
+      .limit(5)
+      .select("name artist uploadedAt");
+
+    const topPlayed = await Song.find()
+      .sort({ playCount: -1 })
+      .limit(5)
+      .select("name artist playCount");
+
+    return {
+      success: true,
+      stats: {
+        totalSongs,
+        totalPlays: totalPlays[0]?.total || 0,
+        totalFavorites,
+        totalStorage: totalStorage[0]?.total || 0,
+        recentSongs: JSON.parse(JSON.stringify(recentSongs)),
+        topPlayed: JSON.parse(JSON.stringify(topPlayed)),
+      },
+    };
+  } catch (error: any) {
+    console.error("Error fetching dashboard stats:", error);
+    return {
+      success: false,
+      error: error.message,
+    };
+  }
+}
+
+/**
+ * Server action to create multiple songs with file uploads (bulk upload)
+ * @param formDataArray - Array of form data containing song details and audio files
+ */
+export async function createBulkSongs(formDataArray: FormData[]): Promise<{
+  success: boolean;
+  message: string;
+  results: CreateSongResult[];
+  successCount: number;
+  failureCount: number;
+}> {
+  try {
+    await connectDB();
+
+    const results: CreateSongResult[] = [];
+    let successCount = 0;
+    let failureCount = 0;
+
+    // Process each song upload
+    for (const formData of formDataArray) {
+      const result = await createSong(formData);
+      results.push(result);
+
+      if (result.success) {
+        successCount++;
+      } else {
+        failureCount++;
+      }
+    }
+
+    return {
+      success: successCount > 0,
+      message: `Uploaded ${successCount} songs successfully. ${failureCount} failed.`,
+      results,
+      successCount,
+      failureCount,
+    };
+  } catch (error: any) {
+    console.error("Error in bulk upload:", error);
+    return {
+      success: false,
+      message: "Bulk upload failed",
+      results: [],
+      successCount: 0,
+      failureCount: formDataArray.length,
+    };
+  }
+}
+
+/**
+ * Server action to upload an image to Cloudinary
+ * @param formData - Form data containing the image file
+ * @returns The Cloudinary image URL and metadata
+ */
+export async function uploadImage(formData: FormData) {
+  try {
+    const file = formData.get("image") as File;
+
+    if (!file) {
+      return {
+        success: false,
+        message: "No image file provided",
+        error: "FILE_REQUIRED",
+      };
+    }
+
+    // Validate file type
+    const validImageTypes = [
+      "image/jpeg",
+      "image/jpg",
+      "image/png",
+      "image/webp",
+      "image/gif",
+    ];
+    if (!validImageTypes.includes(file.type)) {
+      return {
+        success: false,
+        message:
+          "Invalid file type. Please upload an image file (JPEG, PNG, WebP, or GIF).",
+        error: "INVALID_FILE_TYPE",
+      };
+    }
+
+    // Upload to Cloudinary
+    const result = await uploadImageToCloudinary(file);
+
+    return {
+      success: true,
+      message: "Image uploaded successfully!",
+      imageUrl: result.imageUrl,
+      metadata: {
+        publicId: result.publicId,
+        width: result.width,
+        height: result.height,
+        format: result.format,
+        size: result.size,
+      },
+    };
+  } catch (error: any) {
+    console.error("Error uploading image:", error);
+    return {
+      success: false,
+      message: "Failed to upload image",
+      error: error.message || "UNKNOWN_ERROR",
     };
   }
 }

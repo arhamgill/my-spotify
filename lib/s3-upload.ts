@@ -1,4 +1,4 @@
-import { S3Client } from "@aws-sdk/client-s3";
+import { S3Client, DeleteObjectCommand } from "@aws-sdk/client-s3";
 import { Upload } from "@aws-sdk/lib-storage";
 import { parseBuffer } from "music-metadata";
 
@@ -135,4 +135,28 @@ export async function uploadMultipleFiles(files: File[]): Promise<
   });
 
   return Promise.all(uploadPromises);
+}
+
+/**
+ * Delete a file from S3 bucket by URL
+ * @param fileUrl - The S3 URL of the file to delete
+ */
+export async function deleteFileFromS3(fileUrl: string): Promise<void> {
+  try {
+    // Extract the key from the URL
+    // Example URL: https://bucket-name.s3.region.amazonaws.com/music/timestamp-filename.mp3
+    const url = new URL(fileUrl);
+    const key = url.pathname.substring(1); // Remove leading slash
+
+    const command = new DeleteObjectCommand({
+      Bucket: process.env.AWS_BUCKET!,
+      Key: key,
+    });
+
+    await s3Client.send(command);
+    console.log(`Successfully deleted file from S3: ${key}`);
+  } catch (error) {
+    console.error("Error deleting file from S3:", error);
+    throw new Error("Failed to delete file from S3");
+  }
 }
